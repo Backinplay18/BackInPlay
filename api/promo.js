@@ -1,71 +1,47 @@
-// Promo code API via Supabase (replaces JSONBin)
-const https = require('https');
-
-const SUPABASE_URL = process.env.SUPABASE_URL || '';
+// Promo code API on Supabase
+const SUPABASE_URL = (process.env.SUPABASE_URL || '').replace(/\/+$/, '');
 const SUPABASE_KEY = process.env.SUPABASE_SERVICE_KEY || '';
 
 const DEFAULT_PROMOS = {
-  'GOLFING1': {
-    type:     'fixed',
-    value:    7,
-    minOrder: 50,
-    expires:  '2026-12-31',
-    usedBy:   []
-  }
+  'GOLFING1': { type: 'fixed', value: 7, minOrder: 50, expires: '2026-12-31', usedBy: [] }
 };
 
-function supabaseRequest(method, path, body) {
-  return new Promise((resolve, reject) => {
-    const url = new URL(`${SUPABASE_URL}${path}`);
-    const data = body ? JSON.stringify(body) : null;
-    const options = {
-      hostname: url.hostname,
-      path: url.pathname + url.search,
-      method,
-      headers: {
-        'apikey': SUPABASE_KEY,
-        'Authorization': `Bearer ${SUPABASE_KEY}`,
-        'Content-Type': 'application/json',
-        'Prefer': method === 'POST' ? 'resolution=merge-duplicates,return=minimal' : 'return=minimal',
-        ...(data ? { 'Content-Length': Buffer.byteLength(data) } : {})
-      }
-    };
-    const req = https.request(options, res => {
-      let responseData = '';
-      res.on('data', chunk => responseData += chunk);
-      res.on('end', () => {
-        try { resolve(JSON.parse(responseData)); }
-        catch(e) { resolve([]); }
-      });
-    });
-    req.on('error', reject);
-    if (data) req.write(data);
-    req.end();
+async function sb(method, path, body) {
+  const res = await fetch(SUPABASE_URL + path, {
+    method,
+    headers: {
+      apikey: SUPABASE_KEY, // secret keys go ONLY in apikey
+      'Content-Type': 'application/json',
+      Prefer: 'resolution=merge-duplicates,return=minimal'
+    },
+    body: body === undefined ? undefined : JSON.stringify(body)
   });
+  const text = await res.text();
+  let json = null;
+  try { json = text ? JSON.parse(text) : null; } catch (e) {}
+  return { ok: res.ok, status: res.status, json, text };
 }
 
 async function getPromos() {
   try {
-    const rows = await supabaseRequest('GET', '/rest/v1/store?key=eq.promos&select=value', null);
-    if (Array.isArray(rows) && rows.length > 0 && rows[0].value) {
-      return rows[0].value;
-    }
-  } catch(e) {}
+    const r = await sb('GET', '/rest/v1/store?key=eq.promos&select=value');
+    if (r.ok && Array.isArray(r.json) && r.json.length > 0 && r.json[0].value) return r.json[0].value;
+  } catch (e) {}
   return DEFAULT_PROMOS;
 }
 
 async function savePromos(promos) {
-  await supabaseRequest('POST', '/rest/v1/store', {
-    key: 'promos',
-    value: promos,
-    updated_at: new Date().toISOString()
+  const r = await sb('POST', '/rest/v1/store?on_conflict=key', {
+    key: 'promos', value: promos, updated_at: new Date().toISOString()
   });
+  if (!r.ok) throw new Error('Supabase save failed (' + r.status + '): ' + r.text.slice(0, 200));
 }
 
 module.exports = async (req, res) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  res.setHeader('Cache-Control', 'no-store, max-age=0');
   if (req.method === 'OPTIONS') return res.status(200).end();
 
   const { action } = req.query;
@@ -127,7 +103,7 @@ module.exports = async (req, res) => {
     if (promos[key] && contact) {
       if (!promos[key].usedBy) promos[key].usedBy = [];
       promos[key].usedBy.push(contact.toLowerCase());
-      try { await savePromos(promos); } catch(e) {}
+      try { await savePromos(promos); } catch(e) { return res.status(500).json({ success: false, error: e.message }); }
     }
 
     return res.status(200).json({ success: true });
@@ -141,7 +117,7 @@ module.exports = async (req, res) => {
 
   // ── SAVE promos (dashboard) ──
   if (action === 'save' && req.method === 'POST') {
-    try { await savePromos(req.body); } catch(e) {}
+    try { await savePromos(req.body); } catch(e) { return res.status(500).json({ success: false, error: e.message }); }
     return res.status(200).json({ success: true });
   }
 
