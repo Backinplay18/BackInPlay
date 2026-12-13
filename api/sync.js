@@ -1,69 +1,96 @@
-// Inventory + Orders via Supabase (replaces JSONBin)
-const https = require('https');
+// Inventory + Orders storage on Supabase.
+// Open  /api/sync?action=health  in a browser to self-test the connection.
 
-const SUPABASE_URL = process.env.SUPABASE_URL || '';
+const SUPABASE_URL = (process.env.SUPABASE_URL || '').replace(/\/+$/, '');
 const SUPABASE_KEY = process.env.SUPABASE_SERVICE_KEY || '';
 
-function supabaseRequest(method, path, body) {
-  return new Promise((resolve, reject) => {
-    const url = new URL(`${SUPABASE_URL}${path}`);
-    const data = body ? JSON.stringify(body) : null;
-    const options = {
-      hostname: url.hostname,
-      path: url.pathname + url.search,
-      method,
-      headers: {
-        'apikey': SUPABASE_KEY,
-        'Authorization': `Bearer ${SUPABASE_KEY}`,
-        'Content-Type': 'application/json',
-        'Prefer': method === 'POST' ? 'resolution=merge-duplicates,return=minimal' : 'return=minimal',
-        ...(data ? { 'Content-Length': Buffer.byteLength(data) } : {})
-      }
-    };
-    const req = https.request(options, res => {
-      let responseData = '';
-      res.on('data', chunk => responseData += chunk);
-      res.on('end', () => {
-        try { resolve(JSON.parse(responseData)); }
-        catch(e) { resolve([]); }
-      });
-    });
-    req.on('error', reject);
-    if (data) req.write(data);
-    req.end();
+async function sb(method, path, body) {
+  const res = await fetch(SUPABASE_URL + path, {
+    method,
+    headers: {
+      // New-style sb_secret_ keys are not JWTs: send them ONLY in `apikey`.
+      apikey: SUPABASE_KEY,
+      'Content-Type': 'application/json',
+      Prefer: 'resolution=merge-duplicates,return=minimal'
+    },
+    body: body === undefined ? undefined : JSON.stringify(body)
   });
+  const text = await res.text();
+  let json = null;
+  try { json = text ? JSON.parse(text) : null; } catch (e) {}
+  return { ok: res.ok, status: res.status, json, text };
 }
 
 module.exports = async (req, res) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
-
+  res.setHeader('Cache-Control', 'no-store, max-age=0'); // never serve stale inventory
   if (req.method === 'OPTIONS') return res.status(200).end();
 
-  try {
-    const { type, action } = req.query;
-    const key = type === 'orders' ? 'orders' : 'inventory';
+  const { type, action } = req.query;
 
+  // ---------- self-test ----------
+  if (action === 'health') {
+    const out = {
+      hasUrl: !!SUPABASE_URL,
+      hasKey: !!SUPABASE_KEY,
+      keyStartsWith: SUPABASE_KEY.slice(0, 10)
+    };
+    if (!out.hasUrl || !out.hasKey) {
+      out.problem = 'SUPABASE_URL or SUPABASE_SERVICE_KEY is missing in Vercel. Add it, then redeploy.';
+      return res.status(500).json(out);
+    }
+    try {
+      const r = await sb('GET', '/rest/v1/store?select=key');
+      out.supabaseStatus = r.status;
+      out.supabaseReply = (r.text || '').slice(0, 300);
+      out.ok = r.ok;
+      if (r.status === 404) out.problem = 'The "store" table does not exist. Run the SQL again in Supabase.';
+      else if (r.status === 401 || r.status === 403) out.problem = 'Supabase rejected the key. Re-copy the secret key into SUPABASE_SERVICE_KEY and redeploy.';
+      else if (r.ok && Array.isArray(r.json) && r.json.length === 0) out.problem = 'Connected, but the table is empty. Run the INSERT part of the SQL.';
+    } catch (e) {
+      out.ok = false;
+      out.problem = 'Could not reach Supabase: ' + e.message + ' (check SUPABASE_URL spelling)';
+    }
+    return res.status(out.ok ? 200 : 500).json(out);
+  }
+
+  if (!SUPABASE_URL || !SUPABASE_KEY) {
+    return res.status(500).json({ error: 'Supabase env vars are not set on this deployment.' });
+  }
+
+  const key = type === 'orders' ? 'orders' : 'inventory';
+
+  try {
+    // ---------- save ----------
     if (action === 'save') {
-      // UPSERT into store table
-      await supabaseRequest('POST', '/rest/v1/store', {
+      const body = typeof req.body === 'string' ? JSON.parse(req.body) : req.body;
+      const valid = key === 'orders' ? Array.isArray(body) : (body && typeof body === 'object' && !Array.isArray(body));
+      if (!valid) return res.status(400).json({ error: 'Bad data shape for ' + key });
+
+      const r = await sb('POST', '/rest/v1/store?on_conflict=key', {
         key,
-        value: req.body,
+        value: body,
         updated_at: new Date().toISOString()
       });
-      return res.status(200).json({ success: true });
-    } else {
-      // GET from store table
-      const rows = await supabaseRequest('GET', `/rest/v1/store?key=eq.${key}&select=value`, null);
-      if (Array.isArray(rows) && rows.length > 0) {
-        return res.status(200).json(rows[0].value);
+      if (!r.ok) {
+        console.error('Supabase save failed', r.status, r.text);
+        return res.status(500).json({ error: 'Supabase save failed', status: r.status, detail: r.text.slice(0, 300) });
       }
-      // Return empty defaults if not seeded yet
-      return res.status(200).json(key === 'orders' ? [] : {});
+      return res.status(200).json({ success: true });
     }
-  } catch(e) {
-    console.error('Supabase sync error:', e);
+
+    // ---------- get ----------
+    const r = await sb('GET', `/rest/v1/store?key=eq.${key}&select=value`);
+    if (!r.ok) {
+      console.error('Supabase read failed', r.status, r.text);
+      return res.status(500).json({ error: 'Supabase read failed', status: r.status, detail: r.text.slice(0, 300) });
+    }
+    if (Array.isArray(r.json) && r.json.length > 0) return res.status(200).json(r.json[0].value);
+    return res.status(200).json(key === 'orders' ? [] : {});
+  } catch (e) {
+    console.error('sync error', e);
     return res.status(500).json({ error: e.message });
   }
 };
