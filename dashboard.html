@@ -796,13 +796,15 @@
   let lastOrderCount = 0;
 
   const JBIN_HEADERS = { 'Content-Type': 'application/json' };
+  let _lastSaveAt = 0, _polling = false;
 
   async function loadFromCloud() {
     try {
       const [invRes, ordRes] = await Promise.all([
-        fetch('/api/sync?type=inventory&action=get'),
-        fetch('/api/sync?type=orders&action=get')
+        fetch('/api/sync?type=inventory&action=get&_=' + Date.now(), { cache: 'no-store' }),
+        fetch('/api/sync?type=orders&action=get&_=' + Date.now(), { cache: 'no-store' })
       ]);
+      if (!invRes.ok || !ordRes.ok) throw new Error('API ' + invRes.status + '/' + ordRes.status);
       const inv = await invRes.json();
       const ord = await ordRes.json();
       const invData = (inv && typeof inv === 'object' && !Array.isArray(inv) && !inv.data) ? inv : {};
@@ -822,22 +824,26 @@
   }
 
   async function saveInventoryToCloud(inv) {
+    _lastSaveAt = Date.now();
     localStorage.setItem('bip_inventory', JSON.stringify(inv));
     localStorage.setItem('bip_stock', JSON.stringify(inv));
     try {
-      await fetch('/api/sync?type=inventory&action=save', {
+      const r = await fetch('/api/sync?type=inventory&action=save', {
         method: 'POST', headers: JBIN_HEADERS, body: JSON.stringify(inv)
       });
-    } catch(e) { console.log('Inventory save failed'); }
+      if (!r.ok) throw new Error(await r.text());
+    } catch(e) { console.log('Inventory save failed', e); alert('⚠️ Inventory did NOT save to the database. Open /api/sync?action=health to see why.'); }
   }
 
   async function saveOrdersToCloud(ord) {
+    _lastSaveAt = Date.now();
     localStorage.setItem('bip_orders', JSON.stringify(ord));
     try {
-      await fetch('/api/sync?type=orders&action=save', {
+      const r = await fetch('/api/sync?type=orders&action=save', {
         method: 'POST', headers: JBIN_HEADERS, body: JSON.stringify(ord)
       });
-    } catch(e) { console.log('Orders save failed'); }
+      if (!r.ok) throw new Error(await r.text());
+    } catch(e) { console.log('Orders save failed', e); alert('⚠️ Orders did NOT save to the database. Open /api/sync?action=health to see why.'); }
   }
 
   function tryLogin() {
@@ -874,22 +880,38 @@
     document.getElementById('pin-input').value = '';
   }
 
-  async function pollOrders() {
+  // Auto-sync: keeps inventory AND orders current without pressing Refresh.
+  async function pollCloud() {
+    if (_polling) return;
+    if (Date.now() - _lastSaveAt < 4000) return;                       // just saved: let the write settle
+    if (document.getElementById('modal-overlay').classList.contains('open')) return; // order popup open
+    _polling = true;
     try {
-      const res = await fetch('/api/sync?type=orders&action=get');
-      const fresh = await res.json();
-      if (fresh.length !== orders.length) {
-        const newCount = fresh.length - orders.length;
-        orders = fresh;
-        localStorage.setItem('bip_orders', JSON.stringify(orders));
-        renderOrders();
-        updateStats();
-        if (newCount > 0) showNewOrderToast(newCount);
+      const [iR, oR] = await Promise.all([
+        fetch('/api/sync?type=inventory&action=get&_=' + Date.now(), { cache: 'no-store' }),
+        fetch('/api/sync?type=orders&action=get&_=' + Date.now(), { cache: 'no-store' })
+      ]);
+      if (!iR.ok || !oR.ok) return;                                    // server trouble: keep what's on screen
+      const inv = await iR.json();
+      const ord = await oR.json();
+      if (!inv || typeof inv !== 'object' || Array.isArray(inv) || inv.error) return;
+      if (!Array.isArray(ord)) return;
+      if (Date.now() - _lastSaveAt < 4000) return;                     // a save started while we were reading
+      if (JSON.stringify(inv) !== JSON.stringify(inventory)) {
+        inventory = inv;
+        localStorage.setItem('bip_inventory', JSON.stringify(inv));
+        localStorage.setItem('bip_stock', JSON.stringify(inv));
+        renderInventory(); updateStockStat(); updateUnlistedBadge();
       }
-    } catch(e) {
-      const fresh = JSON.parse(localStorage.getItem('bip_orders') || '[]');
-      if (fresh.length !== orders.length) { orders = fresh; renderOrders(); updateStats(); }
-    }
+      if (JSON.stringify(ord) !== JSON.stringify(orders)) {
+        const added = ord.length - orders.length;
+        orders = ord;
+        localStorage.setItem('bip_orders', JSON.stringify(ord));
+        renderOrders(); updateStats();
+        if (added > 0) showNewOrderToast(added);
+      }
+    } catch(e) { /* offline: try again next tick */ }
+    finally { _polling = false; }
   }
 
   async function init() {
@@ -906,7 +928,12 @@
     recalc();
     updateStockStat();
     updateUnlistedBadge();
-    setInterval(pollOrders, 10000);
+    if (!window._pollStarted) {
+      window._pollStarted = true;
+      setInterval(pollCloud, 8000);
+      document.addEventListener('visibilitychange', () => { if (!document.hidden) pollCloud(); });
+      window.addEventListener('focus', pollCloud);
+    }
   }
 
   function showNewOrderToast(count) {
