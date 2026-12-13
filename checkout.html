@@ -445,8 +445,7 @@
         <div class="form-row">
           <div class="form-group">
             <label class="field-label">ZIP Code *</label>
-            <input class="field-input" id="co-zip" type="text" placeholder="33101" maxlength="10"
-              oninput="onZipChange(this.value)" />
+            <input class="field-input" id="co-zip" type="text" placeholder="33101" maxlength="10" />
           </div>
           <div class="form-group">
             <label class="field-label">Country</label>
@@ -455,11 +454,50 @@
         </div>
       </div>
 
-      <!-- Carrier — dynamic via EasyPost -->
+      <!-- Carrier — fixed prices -->
       <div class="form-block" id="shipping-block">
         <div class="form-block-title">🚚 Shipping Method</div>
-        <div id="carrier-options-wrap">
-          <div class="shipping-prompt">Enter your ZIP code above to see live shipping rates</div>
+        <div class="carrier-options">
+          <label class="carrier-opt selected" onclick="selectCarrier(this, 'USPS Priority Mail', 11.00)">
+            <div class="carrier-left">
+              <input type="radio" name="co-carrier" value="USPS Priority Mail|11.00" checked />
+              <div>
+                <div class="carrier-name">USPS Priority Mail</div>
+                <div class="carrier-speed">2–3 business days</div>
+              </div>
+            </div>
+            <div class="carrier-price">$11.00</div>
+          </label>
+          <label class="carrier-opt" onclick="selectCarrier(this, 'USPS Ground Advantage', 7.50)">
+            <div class="carrier-left">
+              <input type="radio" name="co-carrier" value="USPS Ground Advantage|7.50" />
+              <div>
+                <div class="carrier-name">USPS Ground Advantage</div>
+                <div class="carrier-speed">3–5 business days</div>
+              </div>
+            </div>
+            <div class="carrier-price">$7.50</div>
+          </label>
+          <label class="carrier-opt" onclick="selectCarrier(this, 'UPS Ground', 12.50)">
+            <div class="carrier-left">
+              <input type="radio" name="co-carrier" value="UPS Ground|12.50" />
+              <div>
+                <div class="carrier-name">UPS Ground</div>
+                <div class="carrier-speed">3–5 business days</div>
+              </div>
+            </div>
+            <div class="carrier-price">$12.50</div>
+          </label>
+          <label class="carrier-opt" onclick="selectCarrier(this, 'FedEx Home Delivery', 14.00)">
+            <div class="carrier-left">
+              <input type="radio" name="co-carrier" value="FedEx Home Delivery|14.00" />
+              <div>
+                <div class="carrier-name">FedEx Home Delivery</div>
+                <div class="carrier-speed">2–4 business days</div>
+              </div>
+            </div>
+            <div class="carrier-price">$14.00</div>
+          </label>
         </div>
       </div>
 
@@ -515,10 +553,9 @@
 <script>
   // ===== STATE =====
   let cart = JSON.parse(localStorage.getItem('bip_cart') || '[]');
-  let selectedCarrierName  = '';
-  let selectedCarrierPrice = 0;
-  let ratesLoaded = false;
-  let zipDebounce;
+  let selectedCarrierName  = 'USPS Priority Mail';
+  let selectedCarrierPrice = 11.00;
+  let ratesLoaded = true;
 
   const BALL_COLORS = {
     Titleist:    'radial-gradient(circle at 35% 30%, #ffffff, #d8d0c0)',
@@ -611,71 +648,7 @@
     selectedCarrierName  = name;
     selectedCarrierPrice = price;
     updateTotals();
-    document.getElementById('co-place-btn').disabled = false;
-  }
-
-  // ===== REAL-TIME SHIPPING RATES =====
-  function onZipChange(zip) {
-    clearTimeout(zipDebounce);
-    const clean = zip.replace(/\D/g, '');
-    if (clean.length < 5) return;
-    zipDebounce = setTimeout(() => fetchRates(clean), 600);
-  }
-
-  async function fetchRates(zip) {
-    const wrap = document.getElementById('carrier-options-wrap');
-    wrap.innerHTML = '<div class="shipping-loading"><div class="shipping-spinner"></div>Getting live rates...</div>';
-
-    // Reset selection
-    selectedCarrierName  = '';
-    selectedCarrierPrice = 0;
-    ratesLoaded = false;
-    document.getElementById('co-place-btn').disabled = true;
-    updateTotals();
-
-    const city  = document.getElementById('co-city').value.trim();
-    const state = document.getElementById('co-state').value.trim();
-    const totalDozens = cart.reduce((s, i) => s + i.qty, 0) || 1;
-
-    try {
-      const res  = await fetch('/api/shipping-rates', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ toZip: zip, toCity: city, toState: state, totalDozens })
-      });
-      const data = await res.json();
-
-      if (!data.rates || data.rates.length === 0) {
-        wrap.innerHTML = `<div class="shipping-error">⚠️ ${data.error || 'No rates available for this ZIP. Please contact us.'}</div>`;
-        return;
-      }
-
-      ratesLoaded = true;
-      wrap.innerHTML = '<div class="carrier-options">' + data.rates.map((r, i) => `
-        <label class="carrier-opt${i === 0 ? ' selected' : ''}"
-          onclick="selectCarrier(this, ${JSON.stringify(r.displayName)}, ${r.rate})">
-          <div class="carrier-left">
-            <input type="radio" name="co-carrier" value="${r.id}" ${i === 0 ? 'checked' : ''} />
-            <div>
-              <div class="carrier-name">${r.displayName}</div>
-              <div class="carrier-speed">${r.displayDays}</div>
-            </div>
-          </div>
-          <div class="carrier-price">$${r.rate.toFixed(2)}</div>
-        </label>
-      `).join('') + '</div>';
-
-      // Auto-select cheapest (first)
-      const first = data.rates[0];
-      selectedCarrierName  = first.displayName;
-      selectedCarrierPrice = first.rate;
-      updateTotals();
-      if (cart.length > 0) document.getElementById('co-place-btn').disabled = false;
-
-    } catch (err) {
-      wrap.innerHTML = `<div class="shipping-error">⚠️ Could not load rates. Please try again or contact us.</div>`;
-      console.error('Rate fetch error:', err);
-    }
+    document.getElementById('co-place-btn').disabled = cart.length === 0;
   }
 
   // ===== PLACE ORDER WITH STRIPE =====
@@ -705,6 +678,7 @@
     let invData = {};
     try {
       const res = await fetch('/api/sync?type=inventory&action=get');
+      if (!res.ok) throw new Error('API ' + res.status);
       const data = await res.json();
       invData = (data && typeof data === 'object' && !Array.isArray(data) && !data.data) ? data : {};
     } catch(e) {
@@ -831,8 +805,6 @@
               const z = item.dataset.zip;
               document.getElementById('co-zip').value   = z;
               dropdown.style.display = 'none';
-              // Trigger rate fetch with the autofilled ZIP
-              if (z && z.replace(/\D/g,'').length >= 5) fetchRates(z.replace(/\D/g,''));
               document.getElementById('co-contact').focus();
             });
           });
