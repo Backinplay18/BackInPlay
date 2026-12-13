@@ -143,15 +143,21 @@
 </div>
 <script>
   (async () => {
+  // Read with retries. Returns null if the database could not be read, so we never
+  // "save back" an empty list over real data.
+  async function getJSON(url) {
+    for (let i = 0; i < 3; i++) {
+      try { const r = await fetch(url); if (r.ok) return await r.json(); } catch(e) {}
+      await new Promise(res => setTimeout(res, 700));
+    }
+    return null;
+  }
   const pending = JSON.parse(localStorage.getItem('bip_pending_order') || 'null');
   if (pending) {
     const H = { 'Content-Type': 'application/json' };
-    let invData = {};
-    try {
-      const r = await fetch('/api/sync?type=inventory&action=get');
-      const d = await r.json();
-      invData = (d && typeof d === 'object' && !Array.isArray(d) && !d.data) ? d : {};
-    } catch(e) { invData = JSON.parse(localStorage.getItem('bip_inventory') || '{}'); }
+    const invRaw = await getJSON('/api/sync?type=inventory&action=get');
+    const invOk  = !!(invRaw && typeof invRaw === 'object' && !Array.isArray(invRaw) && !invRaw.error);
+    let invData  = invOk ? invRaw : {};
     const ballsTotal  = pending.cart.reduce((s, i) => s + (i.price * i.qty), 0);
     const grandTotal  = ballsTotal + pending.shipCost;
     const cartSummary = pending.cart.map(i => i.qty+'dz '+i.ball).join(', ');
@@ -162,9 +168,11 @@
         if (invData[item.ball].count === 0) delete invData[item.ball];
       }
     });
-    localStorage.setItem('bip_inventory', JSON.stringify(invData));
-    localStorage.setItem('bip_stock', JSON.stringify(invData));
-    fetch('/api/sync?type=inventory&action=save', { method:'POST', headers:H, body:JSON.stringify(invData) }).catch(()=>{});
+    if (invOk) {
+      localStorage.setItem('bip_inventory', JSON.stringify(invData));
+      localStorage.setItem('bip_stock', JSON.stringify(invData));
+      fetch('/api/sync?type=inventory&action=save', { method:'POST', headers:H, body:JSON.stringify(invData) }).catch(()=>{});
+    }
     const order = {
       id: pending.id, date: pending.date, name: pending.name,
       contact: pending.contact, address: pending.address,
@@ -177,14 +185,16 @@
       ballsOrdered: pending.cart.reduce((s,i) => s+(i.qty*12), 0),
       status: 'new', source: 'website', paid: true
     };
-    let existing = [];
-    try {
-      const r = await fetch('/api/sync?type=orders&action=get');
-      const d = await r.json(); existing = Array.isArray(d) ? d : [];
-    } catch(e) { existing = JSON.parse(localStorage.getItem('bip_orders') || '[]'); }
-    existing.unshift(order);
-    localStorage.setItem('bip_orders', JSON.stringify(existing));
-    fetch('/api/sync?type=orders&action=save', { method:'POST', headers:H, body:JSON.stringify(existing) }).catch(()=>{});
+    const ordRaw = await getJSON('/api/sync?type=orders&action=get');
+    if (Array.isArray(ordRaw)) {
+      const existing = ordRaw;
+      existing.unshift(order);
+      localStorage.setItem('bip_orders', JSON.stringify(existing));
+      fetch('/api/sync?type=orders&action=save', { method:'POST', headers:H, body:JSON.stringify(existing) }).catch(()=>{});
+    } else {
+      // Could not read existing orders: do NOT overwrite them. The confirmation email below still reaches the owner.
+      console.warn('Orders database unreachable; order not saved to dashboard:', order.id);
+    }
 
     // Send confirmation email
     fetch('/api/send-email', {
